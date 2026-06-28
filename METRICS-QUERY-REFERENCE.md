@@ -117,153 +117,118 @@ print(json.dumps(data, indent=2))
 
 ## Common Queries
 
-### Status Queries
-
-#### MultiCluster-HUB Status
+### 1. Overall Hub Health
 
 ```promql
-# All hubs and their current phase
+# Hub phase status
 acm_multicluster_hub_status
 
-# Only healthy hubs
+# Healthy hubs only
 acm_multicluster_hub_status{phase="Running"}
 
-# Only unhealthy hubs
-acm_multicluster_hub_status{phase!="Running"}
+# Detect stalled upgrades (currentVersion != desiredVersion)
+acm_multicluster_hub_version_mismatch == 1
 
-# Hub status in specific namespace
-acm_multicluster_hub_status{namespace="open-cluster-management"}
-```
-
-#### MultiCluster Engine Status
-
-```promql
-# All engines and their current phase
-acm_multicluster_engine_status
-
-# Only healthy engines
-acm_multicluster_engine_status{phase="Running"}
-
-# Only unhealthy engines
-acm_multicluster_engine_status{phase!="Running"}
-
-# Engine status in specific namespace
-acm_multicluster_engine_status{namespace="multicluster-engine"}
-```
-
-### Replica Queries
-
-#### MultiCluster-HUB Replicas
-
-```promql
-# Ready replicas
-acm_multicluster_hub_ready_replicas
-
-# Desired replicas
-acm_multicluster_hub_desired_replicas
+# Hub stuck in Installing or Updating
+acm_multicluster_hub_status{phase=~"Installing|Updating"} == 0
 
 # Replica readiness percentage
 (acm_multicluster_hub_ready_replicas / acm_multicluster_hub_desired_replicas) * 100
-
-# Degraded replicas (ready < desired)
-acm_multicluster_hub_ready_replicas{job="multicluster-exporter"} < 
-acm_multicluster_hub_desired_replicas{job="multicluster-exporter"}
 ```
 
-#### MultiCluster Engine Replicas
+### 2. Status Conditions
 
 ```promql
-# Ready replicas
-acm_multicluster_engine_ready_replicas
+# Failed condition is active (immediate problem)
+acm_multicluster_hub_condition{type="Failed"} == 1
 
-# Desired replicas
-acm_multicluster_engine_desired_replicas
+# Hub not yet complete
+acm_multicluster_hub_condition{type="Complete"} == 0
 
-# Replica readiness percentage
-(acm_multicluster_engine_ready_replicas / acm_multicluster_engine_desired_replicas) * 100
+# Hub currently progressing
+acm_multicluster_hub_condition{type="Progressing"} == 1
 
-# Degraded replicas (ready < desired)
-acm_multicluster_engine_ready_replicas < 
-acm_multicluster_engine_desired_replicas
+# All conditions for a specific hub
+acm_multicluster_hub_condition{name="multiclusterhub"}
 ```
 
-### Aggregation Queries
+### 3. Component Health
 
 ```promql
-# Total number of hub instances
-count(acm_multicluster_hub_status)
+# Any degraded MCH component
+acm_multicluster_hub_component_status == 0
 
-# Total number of engine instances
-count(acm_multicluster_engine_status)
+# Specific component check
+acm_multicluster_hub_component_status{component="console"}
+acm_multicluster_hub_component_status{component="search"}
+acm_multicluster_hub_component_status{component="grc"}
 
-# Total ready replicas across all hubs
-sum(acm_multicluster_hub_ready_replicas)
-
-# Total desired replicas across all hubs
-sum(acm_multicluster_hub_desired_replicas)
-
-# Average replica readiness
-avg(acm_multicluster_hub_ready_replicas / acm_multicluster_hub_desired_replicas) * 100
-
-# Count of unhealthy components
-count(acm_multicluster_hub_status == 0) + count(acm_multicluster_engine_status == 0)
+# Count of degraded components
+count(acm_multicluster_hub_component_status == 0)
 ```
 
-### Time-Series Queries (Range)
+### 4. Operator Health
 
 ```promql
-# Hub status over last hour
-acm_multicluster_hub_status[1h]
+# CSV phase (should be Succeeded)
+acm_operator_csv_status
 
-# Replica count trend over 24 hours
-acm_multicluster_hub_ready_replicas[24h]
+# CSV not succeeded
+acm_operator_csv_status == 0
 
-# Rate of change in replicas
-rate(acm_multicluster_hub_ready_replicas[5m])
+# Operator pod status
+acm_operator_pod_status
 
-# Increase in ready replicas over 1 hour
-increase(acm_multicluster_hub_ready_replicas[1h])
+# Pod not running
+acm_operator_pod_status == 0
+
+# Operator pod restarts (high restarts = CrashLoopBackOff)
+acm_operator_pod_restart_total
+
+# Pods with >3 restarts
+acm_operator_pod_restart_total > 3
 ```
 
-### Error & Health Queries
+### 5. MCE Health (Critical Dependency)
 
 ```promql
-# Exporter scrape errors
-acm_exporter_scrape_errors_total
+# MCE status
+acm_multicluster_engine_status
 
-# Error rate per resource type
-rate(acm_exporter_scrape_errors_total[5m])
+# MCE unavailable (critical — breaks RHACM)
+acm_multicluster_engine_status == 0
 
-# Last successful scrape timestamp
-acm_exporter_last_scrape_timestamp_seconds
+# MCE stalled upgrade
+acm_multicluster_engine_version_mismatch == 1
 
-# Time since last scrape
+# MCE degraded components
+acm_multicluster_engine_component_status == 0
+
+# MCE conditions
+acm_multicluster_engine_condition{type="Available"} == 0
+```
+
+### Aggregate Health Overview
+
+```promql
+# Total unhealthy signals across MCH + MCE
+count(acm_multicluster_hub_status == 0)
+  + count(acm_multicluster_engine_status == 0)
+  + count(acm_operator_csv_status == 0)
+
+# All degraded components (MCH + MCE)
+count(acm_multicluster_hub_component_status == 0)
+  + count(acm_multicluster_engine_component_status == 0)
+```
+
+### Exporter Health
+
+```promql
+# Time since last successful scrape
 time() - acm_exporter_last_scrape_timestamp_seconds
-```
 
-### Complex Queries
-
-#### Multi-condition Alert
-
-```promql
-# Hubs with degraded replicas AND Running phase
-(acm_multicluster_hub_ready_replicas < acm_multicluster_hub_desired_replicas)
-and
-(acm_multicluster_hub_status{phase="Running"} == 1)
-```
-
-#### Percentage-based Query
-
-```promql
-# Percentage of ready replicas per hub
-acm_multicluster_hub_ready_replicas / acm_multicluster_hub_desired_replicas * 100
-```
-
-#### Join Query
-
-```promql
-# Join hub status with replica info
-acm_multicluster_hub_status * on (name, namespace) acm_multicluster_hub_desired_replicas
+# Scrape error rate
+rate(acm_exporter_scrape_errors_total[5m])
 ```
 
 ---
@@ -492,30 +457,54 @@ echo ""
 
 ## Reference: Available Metrics
 
-### MultiCluster-HUB Metrics
+### 1. Overall MultiCluster-HUB Health
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `acm_multicluster_hub_status` | Gauge | name, namespace, phase | Hub status (1=healthy, 0=unhealthy) |
+| `acm_multicluster_hub_status` | Gauge | name, namespace, phase | 1=Running, 0=otherwise |
+| `acm_multicluster_hub_info` | Gauge | name, namespace, current_version, desired_version | Version metadata (always 1) |
+| `acm_multicluster_hub_version_mismatch` | Gauge | name, namespace, current_version, desired_version | 1=upgrade stalled, 0=versions match |
 | `acm_multicluster_hub_desired_replicas` | Gauge | name, namespace | Desired replica count |
 | `acm_multicluster_hub_ready_replicas` | Gauge | name, namespace | Ready replica count |
-| `acm_multicluster_hub_info` | Gauge | name, namespace, version, distribution | Hub metadata |
 
-### MultiCluster Engine Metrics
+### 2. Status Conditions
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `acm_multicluster_engine_status` | Gauge | name, namespace, phase | Engine status (1=healthy, 0=unhealthy) |
+| `acm_multicluster_hub_condition` | Gauge | name, namespace, type, reason, message | 1=True, 0=False for each condition (Complete, Progressing, Failed) |
+
+### 3. Component Health
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `acm_multicluster_hub_component_status` | Gauge | name, namespace, component, type, reason, message | 1=healthy, 0=degraded per component |
+
+### 4. Operator Health
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `acm_operator_csv_status` | Gauge | name, namespace, phase, version | 1=Succeeded, 0=otherwise |
+| `acm_operator_pod_status` | Gauge | pod, namespace, phase | 1=Running, 0=otherwise |
+| `acm_operator_pod_restart_total` | Gauge | pod, namespace, container | Container restart count |
+
+### 5. MultiCluster Engine Health
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `acm_multicluster_engine_status` | Gauge | name, namespace, phase | 1=Available/Running, 0=otherwise |
+| `acm_multicluster_engine_info` | Gauge | name, namespace, current_version, desired_version | Version metadata (always 1) |
+| `acm_multicluster_engine_version_mismatch` | Gauge | name, namespace, current_version, desired_version | 1=upgrade stalled, 0=match |
+| `acm_multicluster_engine_condition` | Gauge | name, namespace, type, reason, message | 1=True, 0=False per condition |
 | `acm_multicluster_engine_desired_replicas` | Gauge | name, namespace | Desired replica count |
 | `acm_multicluster_engine_ready_replicas` | Gauge | name, namespace | Ready replica count |
-| `acm_multicluster_engine_info` | Gauge | name, namespace, version | Engine metadata |
+| `acm_multicluster_engine_component_status` | Gauge | name, namespace, component, type, reason, message | 1=healthy, 0=degraded per component |
 
-### Exporter Metrics
+### Exporter Health
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `acm_exporter_scrape_errors_total` | Counter | resource_type | Total scrape errors |
-| `acm_exporter_last_scrape_timestamp_seconds` | Gauge | resource_type | Last successful scrape |
+| `acm_exporter_last_scrape_timestamp_seconds` | Gauge | resource_type | Last successful scrape (multiclusterhub, multiclusterengine, csv, operator_pod) |
 
 ---
 

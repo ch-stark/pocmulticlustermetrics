@@ -103,50 +103,83 @@ kubectl get pods -n multicluster-metrics
 
 ---
 
-## 🔍 What Gets Monitored
+## What Gets Monitored
 
-### MultiCluster-HUB Metrics
-- **Status**: Is the hub running? (1=healthy, 0=unhealthy)
-- **Replicas**: How many pods are running vs. desired
-- **Version**: Current version information
-- **Distribution**: Image repository information
+### 1. Overall MultiCluster-HUB Health
+- **Phase**: Current phase (Running, Installing, Updating, Failed)
+- **Version tracking**: `currentVersion` vs `desiredVersion` to detect stalled upgrades
+- **Replicas**: Ready vs desired replica counts
+- Alert if hub remains in Installing/Updating for >15 minutes
 
-### MultiCluster Engine Metrics
-- **Status**: Is the engine running?
-- **Replicas**: Pod replica status
-- **Version**: Current version information
+### 2. Status Conditions
+- **Complete** (should be True), **Progressing** (should be False), **Failed** (should be False)
+- Reason and Message labels for rapid root-cause identification
+
+### 3. Component Health
+- Per-component status for console, search, governance, application lifecycle, etc.
+- Surfaces components reporting False, WrongVersion, InstallFailed, or other degraded states
+
+### 4. Operator Health
+- ACM ClusterServiceVersion (CSV) phase monitoring (should be `Succeeded`)
+- `multiclusterhub-operator` pod status and restart count
+- Flags pods not Running or in CrashLoopBackOff/Pending states
+
+### 5. MultiCluster Engine (MCE) Health
+- MCE phase and version tracking (critical ACM dependency)
+- MCE status conditions and component health
+- MCE unavailability surfaced as a critical dependency issue
 
 ### Exporter Health
-- **Scrape Errors**: Count of failures to query CRs
-- **Last Scrape Time**: Timestamp of last successful scrape
+- Scrape error counts by resource type
+- Last successful scrape timestamp
 
 ---
 
-## 📈 Example Queries
+## Example Queries
 
-### Check Hub Status
+### Overall Health
 ```promql
-# From inside cluster (via port-forward):
+# Hub phase status
 acm_multicluster_hub_status
 
-# From outside cluster (via route):
-curl -H "Authorization: Bearer $TOKEN" -k \
-  "https://$PROMETHEUS_URL/api/v1/query?query=acm_multicluster_hub_status"
+# Stalled upgrade detection
+acm_multicluster_hub_version_mismatch == 1
 ```
 
-### Check Replica Health
+### Status Conditions
 ```promql
-# Ready vs Desired replicas
-(acm_multicluster_hub_ready_replicas / acm_multicluster_hub_desired_replicas) * 100
+# Failed condition active
+acm_multicluster_hub_condition{type="Failed"} == 1
+
+# Not yet complete
+acm_multicluster_hub_condition{type="Complete"} == 0
 ```
 
-### Alert on Problems
+### Component Health
 ```promql
-# Unhealthy hub
-acm_multicluster_hub_status == 0
+# Any degraded component
+acm_multicluster_hub_component_status == 0
 
-# Degraded replicas
-acm_multicluster_hub_ready_replicas < acm_multicluster_hub_desired_replicas
+# Specific component
+acm_multicluster_hub_component_status{component="console"}
+```
+
+### Operator Health
+```promql
+# CSV not succeeded
+acm_operator_csv_status == 0
+
+# Operator pod restarts
+acm_operator_pod_restart_total > 3
+```
+
+### MCE Dependency
+```promql
+# MCE unavailable (critical)
+acm_multicluster_engine_status == 0
+
+# MCE component issues
+acm_multicluster_engine_component_status == 0
 ```
 
 ---
@@ -309,26 +342,52 @@ See **TESTING-VALIDATION-GUIDE.md** for comprehensive troubleshooting steps.
 
 ---
 
-## 📊 Expected Metrics
+## Expected Metrics
 
-### Hub Metrics
+### 1. Hub Overall Health
 ```
 acm_multicluster_hub_status{name="multiclusterhub", namespace="open-cluster-management", phase="Running"} 1
+acm_multicluster_hub_info{name="multiclusterhub", namespace="open-cluster-management", current_version="2.17.0", desired_version="2.17.0"} 1
+acm_multicluster_hub_version_mismatch{name="multiclusterhub", namespace="open-cluster-management", current_version="2.17.0", desired_version="2.17.0"} 0
 acm_multicluster_hub_desired_replicas{name="multiclusterhub", namespace="open-cluster-management"} 3
 acm_multicluster_hub_ready_replicas{name="multiclusterhub", namespace="open-cluster-management"} 3
 ```
 
-### Engine Metrics
+### 2. Status Conditions
 ```
-acm_multicluster_engine_status{name="multiclusterengine", namespace="multicluster-engine", phase="Running"} 1
-acm_multicluster_engine_desired_replicas{name="multiclusterengine", namespace="multicluster-engine"} 2
-acm_multicluster_engine_ready_replicas{name="multiclusterengine", namespace="multicluster-engine"} 2
+acm_multicluster_hub_condition{name="multiclusterhub", namespace="open-cluster-management", type="Complete", reason="ComponentsFinished", message=""} 1
+acm_multicluster_hub_condition{name="multiclusterhub", namespace="open-cluster-management", type="Progressing", reason="", message=""} 0
+acm_multicluster_hub_condition{name="multiclusterhub", namespace="open-cluster-management", type="Failed", reason="", message=""} 0
+```
+
+### 3. Component Health
+```
+acm_multicluster_hub_component_status{name="multiclusterhub", namespace="open-cluster-management", component="console", type="Available", reason="", message=""} 1
+acm_multicluster_hub_component_status{name="multiclusterhub", namespace="open-cluster-management", component="search", type="Available", reason="", message=""} 1
+acm_multicluster_hub_component_status{name="multiclusterhub", namespace="open-cluster-management", component="grc", type="Available", reason="", message=""} 1
+```
+
+### 4. Operator Health
+```
+acm_operator_csv_status{name="advanced-cluster-management.v2.17.0", namespace="open-cluster-management", phase="Succeeded", version="2.17.0"} 1
+acm_operator_pod_status{pod="multiclusterhub-operator-abc123", namespace="open-cluster-management", phase="Running"} 1
+acm_operator_pod_restart_total{pod="multiclusterhub-operator-abc123", namespace="open-cluster-management", container="multiclusterhub-operator"} 0
+```
+
+### 5. MCE Health
+```
+acm_multicluster_engine_status{name="multiclusterengine", namespace="multicluster-engine", phase="Available"} 1
+acm_multicluster_engine_info{name="multiclusterengine", namespace="multicluster-engine", current_version="2.17.0", desired_version="2.17.0"} 1
+acm_multicluster_engine_condition{name="multiclusterengine", namespace="multicluster-engine", type="Available", reason="", message=""} 1
+acm_multicluster_engine_component_status{name="multiclusterengine", namespace="multicluster-engine", component="discovery", type="Available", reason="", message=""} 1
 ```
 
 ### Exporter Metrics
 ```
 acm_exporter_scrape_errors_total{resource_type="multiclusterhub"} 0
 acm_exporter_last_scrape_timestamp_seconds{resource_type="multiclusterhub"} 1234567890
+acm_exporter_last_scrape_timestamp_seconds{resource_type="csv"} 1234567890
+acm_exporter_last_scrape_timestamp_seconds{resource_type="operator_pod"} 1234567890
 ```
 
 ---
