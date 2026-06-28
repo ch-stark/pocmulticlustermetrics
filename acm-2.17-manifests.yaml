@@ -1,0 +1,529 @@
+# ACM 2.17 Metrics Implementation - All YAML Manifests
+# Quick Deploy Package
+
+---
+# FILE 1: namespace-and-rbac.yaml
+# Deploy RBAC and ServiceAccount
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multicluster-metrics
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: multicluster-exporter
+  namespace: multicluster-metrics
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: multicluster-cr-reader
+rules:
+- apiGroups: ["operator.open-cluster-management.io"]
+  resources: ["multiclusterhubs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["engine.cluster.open-cluster-management.io"]
+  resources: ["multiclusterengines"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods", "services"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["operator.open-cluster-management.io"]
+  resources: ["multiclusterhubs/status"]
+  verbs: ["get"]
+- apiGroups: ["engine.cluster.open-cluster-management.io"]
+  resources: ["multiclusterengines/status"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: multicluster-exporter-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: multicluster-cr-reader
+subjects:
+- kind: ServiceAccount
+  name: multicluster-exporter
+  namespace: multicluster-metrics
+
+---
+# FILE 2: exporter-configmap.yaml
+# ConfigMap containing the Python exporter script
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: multicluster-exporter-script
+  namespace: multicluster-metrics
+data:
+  exporter.py: |
+    #!/usr/bin/env python3
+    """
+    MultiCluster-HUB and Engine Exporter for Prometheus
+    Queries ACM CRs and exposes metrics
+    """
+    import subprocess
+    import json
+    import logging
+    import time
+    from datetime import datetime
+    from prometheus_client import start_http_server, Gauge, Counter, CollectorRegistry
+    import signal
+    import sys
+
+    # Setup logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s'
+    )
+    logger = logging.getLogger(__name__)
+
+    # Create registry
+    registry = CollectorRegistry()
+
+    # Define Metrics - MultiCluster-HUB
+    mch_status = Gauge(
+        'acm_multicluster_hub_status',
+        'MultiCluster-HUB status (1=healthy, 0=unhealthy)',
+        ['name', 'namespace', 'phase'],
+        registry=registry
+    )
+    mch_desired_replicas = Gauge(
+        'acm_multicluster_hub_desired_replicas',
+        'MultiCluster-HUB desired replica count',
+        ['name', 'namespace'],
+        registry=registry
+    )
+    mch_ready_replicas = Gauge(
+        'acm_multicluster_hub_ready_replicas',
+        'MultiCluster-HUB ready replica count',
+        ['name', 'namespace'],
+        registry=registry
+    )
+    mch_info = Gauge(
+        'acm_multicluster_hub_info',
+        'MultiCluster-HUB info',
+        ['name', 'namespace', 'version', 'distribution'],
+        registry=registry
+    )
+
+    # Define Metrics - MultiCluster Engine
+    mce_status = Gauge(
+        'acm_multicluster_engine_status',
+        'MultiCluster Engine status (1=healthy, 0=unhealthy)',
+        ['name', 'namespace', 'phase'],
+        registry=registry
+    )
+    mce_desired_replicas = Gauge(
+        'acm_multicluster_engine_desired_replicas',
+        'MultiCluster Engine desired replica count',
+        ['name', 'namespace'],
+        registry=registry
+    )
+    mce_ready_replicas = Gauge(
+        'acm_multicluster_engine_ready_replicas',
+        'MultiCluster Engine ready replica count',
+        ['name', 'namespace'],
+        registry=registry
+    )
+    mce_info = Gauge(
+        'acm_multicluster_engine_info',
+        'MultiCluster Engine info',
+        ['name', 'namespace', 'version'],
+        registry=registry
+    )
+
+    # Scrape errors counter
+    scrape_errors = Counter(
+        'acm_exporter_scrape_errors_total',
+        'Total number of scrape errors',
+        ['resource_type'],
+        registry=registry
+    )
+
+    # Last scrape timestamp
+    last_scrape_timestamp = Gauge(
+        'acm_exporter_last_scrape_timestamp_seconds',
+        'Last successful scrape timestamp',
+        ['resource_type'],
+        registry=registry
+    )
+
+    def query_multicluster_hub():
+        """Query MultiCluster-HUB CRs and update metrics"""
+        try:
+            logger.info("Querying MultiCluster-HUB CRs...")
+            result = subprocess.run(
+                ['kubectl', 'get', 'multiclusterhub', '-A', '-o', 'json'],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            
+            if result.returncode != 0:
+                logger.error(f"kubectl error: {result.stderr}")
+                scrape_errors.labels(resource_type='multiclusterhub').inc()
+                return
+
+            data = json.loads(result.stdout)
+            
+            if not data['items']:
+                logger.warning("No MultiCluster-HUB CRs found")
+                return
+
+            for item in data['items']:
+                name = item['metadata']['name']
+                namespace = item['metadata']['namespace']
+                status = item.get('status', {})
+                
+                phase = status.get('phase', 'Unknown')
+                desired_replicas = status.get('desiredReplicas', 0)
+                ready_replicas = status.get('readyReplicas', 0)
+                version = status.get('version', 'unknown')
+                distribution = item['spec'].get('imageRepository', 'unknown')
+                
+                # Status metric (1 if running, 0 otherwise)
+                status_value = 1 if phase == 'Running' else 0
+                mch_status.labels(name=name, namespace=namespace, phase=phase).set(status_value)
+                
+                # Replica metrics
+                mch_desired_replicas.labels(name=name, namespace=namespace).set(desired_replicas)
+                mch_ready_replicas.labels(name=name, namespace=namespace).set(ready_replicas)
+                
+                # Info metric
+                mch_info.labels(
+                    name=name,
+                    namespace=namespace,
+                    version=version,
+                    distribution=distribution
+                ).set(1)
+                
+                logger.info(
+                    f"MCH: {name} | Phase: {phase} | "
+                    f"Ready: {ready_replicas}/{desired_replicas}"
+                )
+            
+            last_scrape_timestamp.labels(resource_type='multiclusterhub').set(time.time())
+            
+        except json.JSONDecodeError as e:
+            logger.error(f"JSON decode error for MultiCluster-HUB: {e}")
+            scrape_errors.labels(resource_type='multiclusterhub').inc()
+        except subprocess.TimeoutExpired:
+            logger.error("kubectl command timed out for MultiCluster-HUB")
+            scrape_errors.labels(resource_type='multiclusterhub').inc()
+        except Exception as e:
+            logger.error(f"Error querying MultiCluster-HUB: {e}")
+            scrape_errors.labels(resource_type='multiclusterhub').inc()
+
+    def query_multicluster_engine():
+        """Query MultiCluster Engine CRs and update metrics"""
+        try:
+            logger.info("Querying MultiCluster Engine CRs...")
+            result = subprocess.run(
+                ['kubectl', 'get', 'multiclusterengine', '-A', '-o', 'json'],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+            
+            if result.returncode != 0:
+                logger.error(f"kubectl error: {result.stderr}")
+                scrape_errors.labels(resource_type='multiclusterengine').inc()
+                return
+
+            data = json.loads(result.stdout)
+            
+            if not data['items']:
+                logger.warning("No MultiCluster Engine CRs found")
+                return
+
+            for item in data['items']:
+                name = item['metadata']['name']
+                namespace = item['metadata']['namespace']
+                status = item.get('status', {})
+                
+                phase = status.get('phase', 'Unknown')
+                desired_replicas = status.get('desiredReplicas', 0)
+                ready_replicas = status.get('readyReplicas', 0)
+                version = status.get('version', 'unknown')
+                
+                # Status metric (1 if running, 0 otherwise)
+                status_value = 1 if phase == 'Running' else 0
+                mce_status.labels(name=name, namespace=namespace, phase=phase).set(status_value)
+                
+                # Replica metrics
+                mce_desired_replicas.labels(name=name, namespace=namespace).set(desired_replicas)
+                mce_ready_replicas.labels(name=name, namespace=namespace).set(ready_replicas)
+                
+                # Info metric
+                mce_info.labels(
+                    name=name,
+                    namespace=namespace,
+                    version=version
+                ).set(1)
+                
+                logger.info(
+                    f"MCE: {name} | Phase: {phase} | "
+                    f"Ready: {ready_replicas}/{desired_replicas}"
+                )
+            
+            last_scrape_timestamp.labels(resource_type='multiclusterengine').set(time.time())
+            
+        except json.JSONDecodeError as e:
+            logger.error(f"JSON decode error for MultiCluster Engine: {e}")
+            scrape_errors.labels(resource_type='multiclusterengine').inc()
+        except subprocess.TimeoutExpired:
+            logger.error("kubectl command timed out for MultiCluster Engine")
+            scrape_errors.labels(resource_type='multiclusterengine').inc()
+        except Exception as e:
+            logger.error(f"Error querying MultiCluster Engine: {e}")
+            scrape_errors.labels(resource_type='multiclusterengine').inc()
+
+    def scrape_loop(interval=30):
+        """Main scraping loop"""
+        logger.info(f"Starting scrape loop (interval: {interval}s)")
+        while True:
+            try:
+                query_multicluster_hub()
+                query_multicluster_engine()
+                time.sleep(interval)
+            except KeyboardInterrupt:
+                logger.info("Scrape loop interrupted")
+                break
+            except Exception as e:
+                logger.error(f"Unexpected error in scrape loop: {e}")
+                time.sleep(interval)
+
+    def signal_handler(sig, frame):
+        """Handle graceful shutdown"""
+        logger.info("Received shutdown signal")
+        sys.exit(0)
+
+    if __name__ == '__main__':
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+        
+        logger.info("Starting MultiCluster Exporter")
+        logger.info("Listening on port 8000 (/metrics endpoint)")
+        
+        # Start Prometheus HTTP server
+        start_http_server(8000, registry=registry)
+        
+        # Run scrape loop
+        scrape_loop(interval=30)
+
+---
+# FILE 3: exporter-deployment.yaml
+# Deployment and Service for the exporter
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multicluster-exporter
+  namespace: multicluster-metrics
+  labels:
+    app: multicluster-exporter
+    version: v1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: multicluster-exporter
+  template:
+    metadata:
+      labels:
+        app: multicluster-exporter
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: multicluster-exporter
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+      - name: exporter
+        image: python:3.11-slim
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -c
+        - |
+          pip install --no-cache-dir prometheus-client &&
+          python /app/exporter.py
+        ports:
+        - name: metrics
+          containerPort: 8000
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: exporter-script
+          mountPath: /app
+          readOnly: true
+        livenessProbe:
+          httpGet:
+            path: /metrics
+            port: metrics
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /metrics
+            port: metrics
+          initialDelaySeconds: 10
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 2
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+      volumes:
+      - name: exporter-script
+        configMap:
+          name: multicluster-exporter-script
+          defaultMode: 0555
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 30
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: multicluster-exporter
+  namespace: multicluster-metrics
+  labels:
+    app: multicluster-exporter
+spec:
+  type: ClusterIP
+  ports:
+  - name: metrics
+    port: 8000
+    targetPort: metrics
+    protocol: TCP
+  selector:
+    app: multicluster-exporter
+
+---
+# FILE 4: servicemonitor.yaml
+# ServiceMonitor for Prometheus operator
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: multicluster-metrics
+  namespace: multicluster-metrics
+  labels:
+    app: multicluster-exporter
+    release: prometheus-operator
+spec:
+  selector:
+    matchLabels:
+      app: multicluster-exporter
+  endpoints:
+  - port: metrics
+    interval: 30s
+    scrapeTimeout: 10s
+    path: /metrics
+    relabelings:
+    - sourceLabels: [__meta_kubernetes_namespace]
+      targetLabel: namespace
+    - sourceLabels: [__meta_kubernetes_pod_name]
+      targetLabel: pod
+    - sourceLabels: [__meta_kubernetes_service_name]
+      targetLabel: service
+
+---
+# FILE 5: prometheus-route.yaml
+# Route for external Prometheus access
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: prometheus-user-workload
+  namespace: openshift-user-workload-monitoring
+spec:
+  to:
+    kind: Service
+    name: prometheus-user-workload
+    weight: 100
+  port:
+    targetPort: web
+  tls:
+    termination: reencrypt
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+
+---
+# FILE 6: prometheus-rules.yaml
+# PrometheusRule for alerting
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: multicluster-alerts
+  namespace: multicluster-metrics
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+spec:
+  groups:
+  - name: multicluster.rules
+    interval: 30s
+    rules:
+    - alert: ACMMultiClusterHubDown
+      expr: acm_multicluster_hub_status == 0
+      for: 5m
+      labels:
+        severity: critical
+        service: acm
+      annotations:
+        summary: "MultiCluster-HUB is down"
+        description: "MultiCluster-HUB {{ $labels.name }} in namespace {{ $labels.namespace }} is not in Running state (current phase: {{ $labels.phase }})"
+
+    - alert: ACMMultiClusterHubDegradedReplicas
+      expr: |
+        acm_multicluster_hub_ready_replicas < acm_multicluster_hub_desired_replicas
+      for: 10m
+      labels:
+        severity: warning
+        service: acm
+      annotations:
+        summary: "MultiCluster-HUB has degraded replicas"
+        description: "MultiCluster-HUB {{ $labels.name }} has degraded replicas"
+
+    - alert: ACMMultiClusterEngineDown
+      expr: acm_multicluster_engine_status == 0
+      for: 5m
+      labels:
+        severity: critical
+        service: acm
+      annotations:
+        summary: "MultiCluster Engine is down"
+        description: "MultiCluster Engine {{ $labels.name }} in namespace {{ $labels.namespace }} is not in Running state (current phase: {{ $labels.phase }})"
+
+    - alert: ACMMultiClusterEngineDegradedReplicas
+      expr: |
+        acm_multicluster_engine_ready_replicas < acm_multicluster_engine_desired_replicas
+      for: 10m
+      labels:
+        severity: warning
+        service: acm
+      annotations:
+        summary: "MultiCluster Engine has degraded replicas"
+        description: "MultiCluster Engine {{ $labels.name }} has degraded replicas"
